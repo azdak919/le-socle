@@ -7,6 +7,7 @@ import { handleAudience } from "./audience-http.ts";
 import { accessVerifier } from "./access.ts";
 import { adminGate } from "./admin-gate.ts";
 import { emailFromCookie, ensureAdministrateur } from "./auth.ts";
+import { sessionHorsOrigine } from "./origine.ts";
 import { handleAuth } from "./auth-http.ts";
 import { defaultConfig, loadConfigFile, stringifyConfig, type SocleConfig } from "./config.ts";
 import { handleEditorial } from "./editorial-http.ts";
@@ -34,6 +35,11 @@ export function createSocleServer(config: SocleConfig, admin?: AdminDeps) {
     const path = new URL(url, "http://127.0.0.1").pathname;
     const headers = flatHeaders(request.headers);
     try {
+      if (sessionHorsOrigine(method, headers)) {
+        response.writeHead(403, { "content-type": "text/plain; charset=utf-8" });
+        response.end("origine refusée");
+        return;
+      }
       const actor = admin && config.modules.auth
         ? await emailFromCookie(admin.store, admin.now, headers.cookie)
         : undefined;
