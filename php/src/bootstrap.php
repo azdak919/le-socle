@@ -19,6 +19,7 @@ require_once __DIR__ . '/extensions.php';
 
 function socle_dispatch(string $method, string $uri, string $path, string $raw): array {
     $app = str_starts_with($path, '/v1') || str_starts_with($path, '/admin');
+    if (socle_session_hors_origine($method, $_SERVER)) return socle_text(403, 'origine refusée');
     try {
         $config = socle_load_config();
     } catch (Throwable) {

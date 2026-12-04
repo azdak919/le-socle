@@ -114,6 +114,39 @@ function socle_normalize_email(mixed $value): ?string {
     return $email;
 }
 
+/**
+ * Requête d'écriture qui porte la session mais vient d'une autre origine
+ * (sous-domaine du même site : SameSite=Lax laisse passer le cookie).
+ * Même règle que src/origine.ts.
+ */
+function socle_session_hors_origine(string $method, array $server): bool {
+    if (in_array(strtoupper($method), ['GET', 'HEAD', 'OPTIONS'], true)) return false;
+    if (preg_match('/(?:^|;\s*)socle_session=[^;]/', (string) ($server['HTTP_COOKIE'] ?? '')) !== 1) return false;
+    // Les navigateurs récents disent eux-mêmes d'où vient la requête.
+    $site = strtolower((string) ($server['HTTP_SEC_FETCH_SITE'] ?? ''));
+    if ($site !== '') return $site === 'cross-site' || $site === 'same-site';
+    // Sinon : l'en-tête Origin doit être l'hôte servi ou l'origine publique.
+    $origin = $server['HTTP_ORIGIN'] ?? null;
+    if (!is_string($origin) || $origin === '') return false;
+    if ($origin === 'null') return true;
+    $host = socle_origin_host($origin);
+    if ($host === null) return true;
+    $permis = [];
+    foreach ([$server['HTTP_X_FORWARDED_HOST'] ?? null, $server['HTTP_HOST'] ?? null] as $value) {
+        $value = strtolower(trim(explode(',', (string) $value)[0]));
+        if ($value !== '') $permis[] = $value;
+    }
+    $public = socle_env('SOCLE_PUBLIC_ORIGIN');
+    if (is_string($public) && ($publicHost = socle_origin_host($public)) !== null) $permis[] = $publicHost;
+    return $permis !== [] && !in_array($host, $permis, true);
+}
+
+function socle_origin_host(string $origin): ?string {
+    $parts = parse_url($origin);
+    if (!is_array($parts) || !isset($parts['host'])) return null;
+    return strtolower($parts['host'] . (isset($parts['port']) ? ':' . $parts['port'] : ''));
+}
+
 function socle_cookie_secure(): bool {
     $origin = socle_env('SOCLE_PUBLIC_ORIGIN') ?? '';
     return str_starts_with($origin, 'https://');
