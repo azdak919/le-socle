@@ -21,6 +21,14 @@ const SESSION_MS = 12 * 60 * 60 * 1000;
 const STATE_MS = 10 * 60 * 1000;
 const RESET_MAX = 5;
 const RESET_IP_MAX = 20;
+/** Connexion : au plus 30 refus par adresse et par quart d’heure (en plus des 10 par compte). */
+const LOGIN_IP_MAX = 30;
+/** Lien de connexion par courriel : 5 envois par adresse de courriel, 20 par adresse IP, par quart d’heure. */
+const MAGIC_MAX = 5;
+const MAGIC_IP_MAX = 20;
+/** Code d’installation : 10 essais manqués par quart d’heure, pour tout le monde. */
+const INSTALL_TRIES_MAX = 10;
+const PASSWORD_CHANGE_MAX = 10;
 
 export type { OrgRole } from "./roles.ts";
 export type AuthMode = "magic" | "github" | "access" | "motdepasse";
@@ -118,8 +126,16 @@ function storedProfileJson(names: ProfileNames): string {
  * en PHP (`hash_pbkdf2`) : `pbkdf2-sha256$tours$sel$empreinte` (base64url).
  */
 export function hashPassword(password: string, salt: Uint8Array = randomBytes(16)): string {
-  const hash = pbkdf2Sync(password, salt, PBKDF2_ITERATIONS, 32, "sha256");
+  const hash = pbkdf2Sync(canonicalPassword(password), salt, PBKDF2_ITERATIONS, 32, "sha256");
   return `pbkdf2-sha256$${PBKDF2_ITERATIONS}$${Buffer.from(salt).toString("base64url")}$${hash.toString("base64url")}`;
+}
+
+/**
+ * Forme canonique du mot de passe : NFC (RFC 8265). « é » en un caractère ou en deux (e + accent) donne la
+ * même empreinte, d’un clavier ou d’un appareil à l’autre. L’ASCII n’est pas touché.
+ */
+export function canonicalPassword(password: string): string {
+  return password.normalize("NFC");
 }
 
 export function verifyPassword(password: string, stored: string | null | undefined): boolean {
@@ -128,8 +144,17 @@ export function verifyPassword(password: string, stored: string | null | undefin
   const rounds = Number(parts[1]);
   if (!Number.isInteger(rounds) || rounds < 1000 || rounds > 2_000_000) return false;
   const expected = Buffer.from(parts[3], "base64url");
-  const actual = pbkdf2Sync(password, Buffer.from(parts[2], "base64url"), rounds, expected.length, "sha256");
-  return expected.length === actual.length && timingSafeEqual(expected, actual);
+  const salt = Buffer.from(parts[2], "base64url");
+  // Les empreintes d’avant cette règle ont été faites sur la saisie telle quelle : on les essaie aussi,
+  // seulement quand la saisie n’est pas déjà en NFC (jamais pour de l’ASCII).
+  const canonical = canonicalPassword(password);
+  const forms = canonical === password ? [password] : [canonical, password];
+  let ok = false;
+  for (const form of forms) {
+    const actual = pbkdf2Sync(form, salt, rounds, expected.length, "sha256");
+    if (expected.length === actual.length && timingSafeEqual(expected, actual)) ok = true;
+  }
+  return ok;
 }
 
 function checkPassword(password: unknown): string {
@@ -158,9 +183,11 @@ export async function passwordInstall(
   if (!clean) throw new AuthError("demande refusée");
   const secret = checkPassword(password);
   if (await anyMember(store)) throw new AuthError("déjà installé");
+  if (await tooManyTries(store, "install-tries", now, INSTALL_TRIES_MAX)) throw new AuthError("trop d'essais");
   try {
     await verifierCodeInstallation(store, code);
   } catch (error) {
+    await bumpTries(store, "install-tries", now);
     throw new AuthError(error instanceof Error ? error.message : "Ce code d’installation n’est pas le bon. Il se trouve dans le fichier donnees/code-installation.txt, sur le serveur.");
   }
   await store.put("auth", `member:${clean}`, "administrateur");
@@ -184,10 +211,15 @@ export async function passwordLogin(
   now: Date,
   email: unknown,
   password: unknown,
+  ip?: string | null,
 ): Promise<string> {
   requireMode(runtime, "motdepasse");
   const clean = normalizeEmail(email);
   if (!clean || typeof password !== "string") throw new AuthError("accès refusé");
+  // Par adresse IP aussi : sans cela, des courriels tirés au hasard (ou un mot de passe essayé sur chaque
+  // compte) ne seraient jamais limités, et chaque essai coûte un calcul PBKDF2.
+  const ipKey = limitedIp(ip) ? `login-ip:${limitedIp(ip)}` : null;
+  if (ipKey && await tooManyTries(store, ipKey, now, LOGIN_IP_MAX)) throw new AuthError("trop d'essais");
   const triesKey = `tries:${clean}`;
   const tries = JSON.parse((await store.get("auth", triesKey)) ?? "{}") as { n?: number; since?: string };
   const fresh = tries.since && now.getTime() - Date.parse(tries.since) < TRIES_MS;
@@ -199,6 +231,7 @@ export async function passwordLogin(
   const ok = known && matches;
   if (!ok) {
     await store.put("auth", triesKey, JSON.stringify({ n: (fresh ? tries.n ?? 0 : 0) + 1, since: fresh ? tries.since : now.toISOString() }));
+    if (ipKey) await bumpTries(store, ipKey, now);
     throw new AuthError("accès refusé");
   }
   await store.delete("auth", triesKey);
@@ -372,11 +405,18 @@ export async function startMagic(
   runtime: AuthRuntime | undefined,
   now: Date,
   email: string,
+  ip?: string | null,
 ): Promise<void> {
   requireMode(runtime, "magic");
   if (!await canSendMail(runtime) || !runtime?.mailer) throw new AuthError("smtp absent");
   const clean = normalizeEmail(email);
   if (!clean) throw new AuthError("demande refusée");
+  // Le lien part à n’importe quelle adresse valide : sans limite, ce serait un robinet à courriels.
+  const ipKey = limitedIp(ip) ? `magic-ip:${limitedIp(ip)}` : null;
+  if (ipKey && await tooManyTries(store, ipKey, now, MAGIC_IP_MAX)) throw new AuthError("trop d'essais");
+  if (await tooManyTries(store, `magic-tries:${clean}`, now, MAGIC_MAX)) throw new AuthError("trop d'essais");
+  await bumpTries(store, `magic-tries:${clean}`, now);
+  if (ipKey) await bumpTries(store, ipKey, now);
   await forgetExpired(store, now);
   const raw = newToken(runtime);
   const hash = hashToken(raw);
@@ -786,8 +826,14 @@ export async function changeOwnPassword(
   if (!(await roleOf(store, actor))) throw new AuthError("accès refusé");
   if (typeof current !== "string") throw new AuthError("accès refusé");
   const secret = checkPassword(next);
+  // Une session volée ne doit pas servir à deviner le mot de passe actuel sans limite.
+  if (await tooManyTries(store, `mdp-tries:${actor}`, now, PASSWORD_CHANGE_MAX)) throw new AuthError("trop d'essais");
   const matches = verifyPassword(current, (await store.get("auth", `password:${actor}`)) ?? DUMMY_HASH);
-  if (!matches) throw new AuthError("accès refusé");
+  if (!matches) {
+    await bumpTries(store, `mdp-tries:${actor}`, now);
+    throw new AuthError("accès refusé");
+  }
+  await store.delete("auth", `mdp-tries:${actor}`);
   if (current === secret) throw new AuthError("mot de passe inchangé");
   await store.put("auth", `password:${actor}`, hashPassword(secret));
   const keep = readCookie(cookie, "socle_session");
@@ -952,11 +998,27 @@ function requireMode(runtime: AuthRuntime | undefined, expected: AuthMode): asse
   if (runtime?.mode !== expected) throw new AuthError("mode inconnu");
 }
 
+/**
+ * Forme canonique d’un courriel : NFKC (pleine chasse, signe Kelvin, ligatures se replient sur les lettres
+ * de base), minuscules, puis ASCII seulement. Un courriel ne contient jamais de caractère invisible, de
+ * contrôle, d’espace ni de séparateur de destinataires (< > , ; : " ( ) [ ] \) : l’enveloppe SMTP et
+ * l’en-tête « To » reprennent l’adresse telle quelle. Deux adresses qui se
+ * ressemblent sans être identiques (cyrillique, grec) ne sont jamais le même compte, et ne passent pas.
+ */
 export function normalizeEmail(value: unknown): string | null {
-  if (typeof value !== "string") return null;
-  const email = value.trim().toLowerCase();
-  if (email.length > 200 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return null;
+  if (typeof value !== "string" || value.length > 1000) return null;
+  const email = value.normalize("NFKC").toLowerCase().normalize("NFKC").replace(/^[\t\n\v\f\r ]+|[\t\n\v\f\r ]+$/g, "");
+  if (email.length > 200 || !EMAIL_FORM.test(email)) return null;
   return email;
+}
+
+const EMAIL_FORM = /^[a-z0-9!#$%&'*+/=?^_`{|}~.-]+@[a-z0-9.-]+\.[a-z0-9-]+$/;
+
+/** Adresse utilisable pour limiter les essais : jamais celle du mandataire local (elle serait commune à tous). */
+function limitedIp(ip: string | null | undefined): string | null {
+  const clean = String(ip ?? "").trim().slice(0, 128);
+  if (!clean || clean === "127.0.0.1" || clean === "::1" || clean === "::ffff:127.0.0.1") return null;
+  return clean;
 }
 
 function newToken(runtime: AuthRuntime): string {

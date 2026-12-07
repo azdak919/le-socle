@@ -68,7 +68,8 @@ function socle_assurer_code_installation(SocleStore $store): array {
 function socle_verifier_code_installation(SocleStore $store, mixed $brut): void {
     $attendu = socle_assurer_code_installation($store)['code'];
     $donne = strtoupper(trim((string) $brut));
-    if ($donne === '' || $donne !== strtoupper($attendu)) {
+    // Comparaison en temps constant, sur deux empreintes de même longueur.
+    if ($donne === '' || !hash_equals(hash('sha256', strtoupper($attendu), true), hash('sha256', $donne, true))) {
         throw new SocleHttp('Ce code d’installation n’est pas le bon. Il se trouve dans le fichier donnees/code-installation.txt, sur le serveur.');
     }
 }

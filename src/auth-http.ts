@@ -69,7 +69,7 @@ export async function handleAuth(
         requireKnownMode(deps);
         throw new AuthError("demande refusée");
       }
-      await startMagic(deps.store, deps.auth, deps.now(), body.email);
+      await startMagic(deps.store, deps.auth, deps.now(), body.email, client.ip);
       return { status: 202, body: "", headers: {} };
     }
     if (path === "/v1/auth/lien" && method === "GET") {
@@ -133,7 +133,7 @@ export async function handleAuth(
         return { status: 204, body: "", headers: { "set-cookie": sessionCookie(session, secure) } };
       }
       if (!body || Object.keys(body).sort().join(",") !== "email,password") throw new AuthError("demande refusée");
-      const session = await passwordLogin(deps.store, deps.auth, deps.now(), body.email, body.password);
+      const session = await passwordLogin(deps.store, deps.auth, deps.now(), body.email, body.password, client.ip);
       return { status: 204, body: "", headers: { "set-cookie": sessionCookie(session, secure) } };
     }
     if (path === "/v1/auth/deconnexion" && method === "POST") {

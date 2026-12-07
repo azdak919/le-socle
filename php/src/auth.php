@@ -12,16 +12,36 @@ const SOCLE_SESSION_MS = 43200000;
 const SOCLE_STATE_MS = 600000;
 const SOCLE_RESET_MAX = 5;
 const SOCLE_RESET_IP_MAX = 20;
+/** Connexion : au plus 30 refus par adresse et par quart d’heure (en plus des 10 par compte). */
+const SOCLE_LOGIN_IP_MAX = 30;
+/** Lien de connexion par courriel : 5 envois par courriel, 20 par adresse IP, par quart d’heure. */
+const SOCLE_MAGIC_MAX = 5;
+const SOCLE_MAGIC_IP_MAX = 20;
+/** Code d’installation : 10 essais manqués par quart d’heure, pour tout le monde. */
+const SOCLE_INSTALL_TRIES_MAX = 10;
+const SOCLE_PASSWORD_CHANGE_MAX = 10;
 const SOCLE_PBKDF2_ITERATIONS = 210000;
 const SOCLE_MIN_PASSWORD = 10;
 const SOCLE_MAX_TRIES = 10;
 const SOCLE_TRIES_MS = 900000;
 const SOCLE_DUMMY_HASH = 'pbkdf2-sha256$210000$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA';
 
+/**
+ * Forme canonique du mot de passe : NFC (RFC 8265), comme en Node. Sans l’extension intl, la saisie reste
+ * telle quelle (le serveur Node, lui, sait toujours la mettre en NFC et essaie les deux formes).
+ */
+function socle_canonical_password(string $password): string {
+    if (class_exists('Normalizer')) {
+        $nfc = Normalizer::normalize($password, Normalizer::FORM_C);
+        if (is_string($nfc)) return $nfc;
+    }
+    return $password;
+}
+
 /** Même format que Node : pbkdf2-sha256$tours$sel$empreinte (base64url). */
 function socle_hash_password(string $password, ?string $salt = null): string {
     $salt ??= random_bytes(16);
-    $hash = hash_pbkdf2('sha256', $password, $salt, SOCLE_PBKDF2_ITERATIONS, 32, true);
+    $hash = hash_pbkdf2('sha256', socle_canonical_password($password), $salt, SOCLE_PBKDF2_ITERATIONS, 32, true);
     return 'pbkdf2-sha256$' . SOCLE_PBKDF2_ITERATIONS . '$' . socle_b64url($salt) . '$' . socle_b64url($hash);
 }
 
@@ -32,8 +52,17 @@ function socle_verify_password(string $password, ?string $stored): bool {
     if ((string) $rounds !== $parts[1] || $rounds < 1000 || $rounds > 2000000) return false;
     $expected = socle_b64url_decode($parts[3]);
     if ($expected === '') return false;
-    $actual = hash_pbkdf2('sha256', $password, socle_b64url_decode($parts[2]), $rounds, strlen($expected), true);
-    return hash_equals($expected, $actual);
+    $salt = socle_b64url_decode($parts[2]);
+    // Les empreintes d’avant cette règle ont été faites sur la saisie telle quelle : on les essaie aussi,
+    // seulement quand la saisie n’est pas déjà en NFC (jamais pour de l’ASCII).
+    $canonical = socle_canonical_password($password);
+    $forms = $canonical === $password ? [$password] : [$canonical, $password];
+    $ok = false;
+    foreach ($forms as $form) {
+        $actual = hash_pbkdf2('sha256', $form, $salt, $rounds, strlen($expected), true);
+        if (hash_equals($expected, $actual)) $ok = true;
+    }
+    return $ok;
 }
 
 function socle_check_password(mixed $password): string {
@@ -54,7 +83,13 @@ function socle_password_install(SocleStore $store, DateTimeImmutable $now, mixed
     if ($clean === null) throw new SocleHttp('demande refusée');
     $secret = socle_check_password($password);
     if (socle_any_member($store)) throw new SocleHttp('déjà installé', 409);
-    socle_verifier_code_installation($store, $code);
+    if (socle_too_many_tries($store, 'install-tries', $now, SOCLE_INSTALL_TRIES_MAX)) throw new SocleHttp("trop d'essais", 429);
+    try {
+        socle_verifier_code_installation($store, $code);
+    } catch (SocleHttp $erreur) {
+        socle_bump_tries($store, 'install-tries', $now);
+        throw $erreur;
+    }
     $store->put('auth', 'member:' . $clean, 'administrateur');
     $store->put('auth', 'password:' . $clean, socle_hash_password($secret));
     $givenPrenom = is_string($prenom) ? trim(preg_replace('/\s+/', ' ', $prenom) ?? '') : '';
@@ -75,10 +110,15 @@ function socle_installation_keys_ok(array $body): bool {
     return array_diff($keys, ['email', 'password', 'code', 'prenom', 'nom']) === [];
 }
 
-function socle_password_login(SocleStore $store, DateTimeImmutable $now, mixed $email, mixed $password): string {
+function socle_password_login(SocleStore $store, DateTimeImmutable $now, mixed $email, mixed $password, ?string $ip = null): string {
     socle_require_mode(socle_auth_runtime(), 'motdepasse');
     $clean = socle_normalize_email($email);
     if ($clean === null || !is_string($password)) throw new SocleHttp('accès refusé', 401);
+    // Par adresse IP aussi : sans cela, des courriels tirés au hasard (ou un mot de passe essayé sur chaque
+    // compte) ne seraient jamais limités, et chaque essai coûte un calcul PBKDF2.
+    $limitedIp = socle_limited_ip($ip);
+    $ipKey = $limitedIp !== null ? 'login-ip:' . $limitedIp : null;
+    if ($ipKey !== null && socle_too_many_tries($store, $ipKey, $now, SOCLE_LOGIN_IP_MAX)) throw new SocleHttp("trop d'essais", 429);
     $key = 'tries:' . $clean;
     $tries = json_decode((string) ($store->get('auth', $key) ?? '{}'), true);
     if (!is_array($tries)) $tries = [];
@@ -90,6 +130,7 @@ function socle_password_login(SocleStore $store, DateTimeImmutable $now, mixed $
     $matches = socle_verify_password($password, ($known ? $store->get('auth', 'password:' . $clean) : null) ?? SOCLE_DUMMY_HASH);
     if (!$known || !$matches) {
         $store->put('auth', $key, socle_json(['n' => ($fresh ? $count : 0) + 1, 'since' => $fresh ? $since : socle_iso($now)]));
+        if ($ipKey !== null) socle_bump_tries($store, $ipKey, $now);
         throw new SocleHttp('accès refusé', 401);
     }
     $store->delete('auth', $key);
@@ -107,11 +148,29 @@ function socle_canonical_role(?string $value): ?string {
     return $value !== null ? (SOCLE_LEGACY_ROLES[$value] ?? null) : null;
 }
 
+/**
+ * Forme canonique d’un courriel, comme en Node : NFKC (si l’extension intl est là), minuscules, puis ASCII
+ * seulement. Jamais de caractère invisible, de contrôle, d’espace ni de séparateur de destinataires
+ * (< > , ; : " ( ) [ ] \) : l’enveloppe SMTP et l’en-tête « To » reprennent l’adresse telle quelle.
+ * Sans intl, tout ce qui n’est pas ASCII est refusé tel quel (la forme de compatibilité n’est pas repliée).
+ */
 function socle_normalize_email(mixed $value): ?string {
-    if (!is_string($value)) return null;
-    $email = strtolower(trim($value));
-    if (strlen($email) > 200 || preg_match('/^[^\s@]+@[^\s@]+\.[^\s@]+$/', $email) !== 1) return null;
+    if (!is_string($value) || strlen($value) > 1000) return null;
+    if (class_exists('Normalizer')) {
+        $nfkc = Normalizer::normalize($value, Normalizer::FORM_KC);
+        if (!is_string($nfkc)) return null;
+        $value = $nfkc;
+    }
+    $email = trim(strtolower($value), " \t\n\r\x0B\f");
+    if (strlen($email) > 200 || preg_match('/^[a-z0-9!#$%&\'*+\/=?^_`{|}~.-]+@[a-z0-9.-]+\.[a-z0-9-]+$/D', $email) !== 1) return null;
     return $email;
+}
+
+/** Adresse utilisable pour limiter les essais : jamais celle du mandataire local (elle serait commune à tous). */
+function socle_limited_ip(?string $ip): ?string {
+    $clean = substr(trim((string) $ip), 0, 128);
+    if ($clean === '' || in_array($clean, ['127.0.0.1', '::1', '::ffff:127.0.0.1'], true)) return null;
+    return $clean;
 }
 
 /**
@@ -286,12 +345,19 @@ function socle_create_session(SocleStore $store, string $email, DateTimeImmutabl
     return $raw;
 }
 
-function socle_start_magic(SocleStore $store, ?array $smtp, DateTimeImmutable $now, string $email): void {
+function socle_start_magic(SocleStore $store, ?array $smtp, DateTimeImmutable $now, string $email, ?string $ip = null): void {
     $runtime = socle_auth_runtime();
     socle_require_mode($runtime, 'magic');
     if ($smtp === null) throw new SocleHttp('smtp absent', 409);
     $clean = socle_normalize_email($email);
     if ($clean === null) throw new SocleHttp('demande refusée');
+    // Le lien part à n’importe quelle adresse valide : sans limite, ce serait un robinet à courriels.
+    $limitedIp = socle_limited_ip($ip);
+    $ipKey = $limitedIp !== null ? 'magic-ip:' . $limitedIp : null;
+    if ($ipKey !== null && socle_too_many_tries($store, $ipKey, $now, SOCLE_MAGIC_IP_MAX)) throw new SocleHttp("trop d'essais", 429);
+    if (socle_too_many_tries($store, 'magic-tries:' . $clean, $now, SOCLE_MAGIC_MAX)) throw new SocleHttp("trop d'essais", 429);
+    socle_bump_tries($store, 'magic-tries:' . $clean, $now);
+    if ($ipKey !== null) socle_bump_tries($store, $ipKey, $now);
     socle_forget_expired($store, $now);
     $raw = socle_new_token();
     $hash = socle_hash($raw);
@@ -730,8 +796,14 @@ function socle_change_own_password(SocleStore $store, DateTimeImmutable $now, ?s
     if ($actor === null || socle_role_of($store, $actor) === null) throw new SocleHttp('accès refusé', 401);
     if (!is_string($current)) throw new SocleHttp('accès refusé', 401);
     $secret = socle_check_password($next);
+    // Une session volée ne doit pas servir à deviner le mot de passe actuel sans limite.
+    if (socle_too_many_tries($store, 'mdp-tries:' . $actor, $now, SOCLE_PASSWORD_CHANGE_MAX)) throw new SocleHttp("trop d'essais", 429);
     $matches = socle_verify_password($current, $store->get('auth', 'password:' . $actor) ?? SOCLE_DUMMY_HASH);
-    if (!$matches) throw new SocleHttp('accès refusé', 401);
+    if (!$matches) {
+        socle_bump_tries($store, 'mdp-tries:' . $actor, $now);
+        throw new SocleHttp('accès refusé', 401);
+    }
+    $store->delete('auth', 'mdp-tries:' . $actor);
     if ($current === $secret) throw new SocleHttp('mot de passe inchangé');
     $store->put('auth', 'password:' . $actor, socle_hash_password($secret));
     $token = socle_cookie($cookie ?? '', 'socle_session');
@@ -886,7 +958,7 @@ function socle_handle_auth(string $method, string $url, array $config, SocleStor
                 if ($mode !== 'magic' && $mode !== 'github' && $mode !== 'access' && $mode !== 'motdepasse') throw new SocleHttp('mode inconnu', 409);
                 throw new SocleHttp('demande refusée');
             }
-            socle_start_magic($store, $smtp, $now, $body['email']);
+            socle_start_magic($store, $smtp, $now, $body['email'], $ip);
             return socle_result(202);
         }
         if ($path === '/v1/auth/lien' && $method === 'GET') {
@@ -943,7 +1015,7 @@ function socle_handle_auth(string $method, string $url, array $config, SocleStor
                 return socle_result(204, '', ['set-cookie' => socle_session_cookie($session)]);
             }
             if ($body === null || socle_keys($body) !== 'email,password') throw new SocleHttp('demande refusée');
-            $session = socle_password_login($store, $now, $body['email'], $body['password']);
+            $session = socle_password_login($store, $now, $body['email'], $body['password'], $ip);
             return socle_result(204, '', ['set-cookie' => socle_session_cookie($session)]);
         }
         if ($path === '/v1/auth/deconnexion' && $method === 'POST') {
