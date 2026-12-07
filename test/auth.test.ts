@@ -72,8 +72,9 @@ async function migrated(modules: Array<"auth" | "export"> = ["auth"]) {
   return store;
 }
 
+// Les compteurs d’essais (« magic-tries: ») ne sont ni des jetons ni des secrets : seuls les jetons comptent ici.
 async function dumped(store: SocleStore): Promise<string> {
-  return JSON.stringify(await store.list("auth"));
+  return JSON.stringify((await store.list("auth")).filter((row) => !row.key.startsWith("magic-tries:")));
 }
 
 function silence<T>(run: () => Promise<T>): Promise<{ result: T; logs: string[] }> {
@@ -150,7 +151,7 @@ test("le lien magique ne garde que le hachage, et un champ en trop est refusé",
     assert.equal(posted.logs.join(" ").includes(token), false);
     assert.equal(sent[0]?.to, "ada@journal.test");
     assert.equal(sent[0]?.url.includes(token), true);
-    const rows = await store.list("auth");
+    const rows = (await store.list("auth")).filter((row) => !row.key.startsWith("magic-tries:"));
     assert.deepEqual(rows.map((row) => row.key), [`magic:${sha(token)}`]);
     assert.equal(hashToken(token), sha(token));
     const stored = JSON.parse(rows[0]?.value ?? "{}") as { email: string; exp: string };
@@ -167,7 +168,7 @@ test("le lien magique ne garde que le hachage, et un champ en trop est refusé",
     assert.equal(consumed.result.headers.location.includes(session), false);
     assert.match(consumed.result.headers["set-cookie"] ?? "", new RegExp(`^socle_session=${session}; HttpOnly`));
     assert.equal(consumed.logs.join(" ").includes(session), false);
-    const after = await store.list("auth");
+    const after = (await store.list("auth")).filter((row) => !row.key.startsWith("magic-tries:"));
     assert.equal(after.some((row) => row.key.startsWith("magic:")), false);
     assert.deepEqual(after.map((row) => row.key), [`session:${sha(session)}`]);
     assert.equal(JSON.stringify(after).includes(session), false);

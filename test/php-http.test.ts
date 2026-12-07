@@ -431,7 +431,8 @@ test("le lien magique PHP part par SMTP et n'enregistre que le hachage", async (
     assert.equal(token.length > 20, true);
     const saved = openSqliteFile(db);
     await saved.resume();
-    const rows = await saved.list("auth");
+    // Les compteurs d’essais (« magic-tries: ») ne sont pas des jetons : seul le jeton compte ici.
+    const rows = (await saved.list("auth")).filter((row) => !row.key.startsWith("magic-tries:"));
     await saved.close();
     assert.equal(rows.length, 1);
     assert.equal(rows[0]?.key, "magic:" + createHash("sha256").update(token).digest("hex"));

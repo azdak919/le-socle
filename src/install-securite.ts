@@ -2,6 +2,7 @@
  * Code d’installation à usage unique, et avis si le dossier des données
  * se trouve dans l’espace Web.
  */
+import { createHash, timingSafeEqual } from "node:crypto";
 import { dirname, join, resolve, sep } from "node:path";
 import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 
@@ -80,7 +81,9 @@ export async function assurerCodeInstallation(store: SocleStore): Promise<{ code
 export async function verifierCodeInstallation(store: SocleStore, brut: unknown): Promise<void> {
   const { code } = await assurerCodeInstallation(store);
   const donne = String(brut ?? "").trim().toUpperCase();
-  if (!donne || donne !== code.toUpperCase()) {
+  // Comparaison en temps constant, sur deux empreintes de même longueur.
+  const sha = (texte: string) => createHash("sha256").update(texte).digest();
+  if (!donne || !timingSafeEqual(sha(donne), sha(code.toUpperCase()))) {
     throw new Error("Ce code d’installation n’est pas le bon. Il se trouve dans le fichier donnees/code-installation.txt, sur le serveur.");
   }
 }
