@@ -27,7 +27,7 @@ jobs:
     permissions:
       issues: write
       actions: read
-    uses: azdak919/le-kiosque/.github/workflows/ci-en-echec.yml@main
+    uses: azdak919/le-kiosque/.github/workflows/ci-en-echec.yml@2e6fd2cf35c523b3f42437514219424b1446e20d # main au 25 déc. 2026
     with:
       nom: ${{ github.event.workflow_run.name }}
       conclusion: ${{ github.event.workflow_run.conclusion }}
