@@ -2,13 +2,23 @@
 
 Lire [`docs/plan.md`](docs/plan.md) avant d'écrire du code. Le plan est accepté. En place : squelette, archive (module 7), éditorial (module 2, contrat épinglé dans `src/kiosque-pin.ts`), médias et crédits (module 3), identité (module 1), relecture et publication programmée (module 6), audience anonyme (module 4), abonnements (module 5). La version 1.0.0 fige `/v1`. La suite du Kiosque épinglé passe sur SQLite (Node et PHP). PHP sert le même contrat, sans démon : `php/public` est le contrôleur, la base est hors de cette racine. La suite est l'intégration Kiosque, puis le compteur de LE-RADAR.
 
+## Règles obligatoires pour les agents
+
+- Faire uniquement ce que demande l’issue, sans remaniement non demandé. Travailler sur une branche et ouvrir une pull request vers `main` ; ne jamais pousser directement sur `main`.
+- Chaque commit est signé `Azdak <azdak-qc@proton.me>`, auteur et committer, avec `git commit -s` (ligne `Signed-off-by`, exigée par la vérification DCO). Configurer ces valeurs localement pour le dépôt.
+- Ne jamais mentionner le nom légal du propriétaire, son domaine personnel ni ses autres adresses de courriel dans le code, les commits (y compris leur auteur), la configuration ou la documentation. Ce projet est publié uniquement sous le pseudonyme Azdak.
+- Ne jamais faire de push forcé ni réécrire un historique déjà poussé. Ajouter explicitement les fichiers voulus (`git add chemin/vers/fichier`) ; jamais `git add -A` ni `git add .`.
+- Ne jamais désactiver un workflow ou un test pour faire taire un échec : corriger la cause.
+- Ne toucher à aucun secret. Ne jamais versionner de jeton ni de secret.
+- Quand un chantier change, mettre à jour `CHANTIERS.md` à la racine du dépôt dans la même pull request (le créer s’il n’existe pas). Chaque chantier ouvert correspond à une seule issue GitHub portant l’étiquette « chantier ».
+- Rédiger l’interface et les textes en français, avec les termes de l’OQLF. Utiliser des systèmes de design libres et éprouvés plutôt que du CSS entièrement fait à la main.
+
 ## Git
 
 La source de vérité, quand le clone est sous `VisualCode/`, est `../GIT-AND-TEST-SAFETY.md`.
 
 - Branche, vérification locale, pull request, lien cliquable. Pas de commit direct sur `main`.
-- Identité des commits : **Azdak** `<azdak-qc@proton.me>`. Jamais d'autre nom ni d'autre courriel.
-- Pour se mettre à jour : fusionner `main` dans la branche. Pas de force-push, pas de réécriture d'un historique déjà poussé.
+- Pour se mettre à jour : fusionner `main` dans la branche.
 - Fusion : une pull request se fusionne quand le job `test` est vert, avec l'accord du propriétaire, en local (`git merge --no-ff`, ou squash local), commit signé `Azdak <azdak-qc@proton.me>` avec `Signed-off-by`, puis simple push de `main` (jamais de force push), branche supprimée. Pas de squash sur le site de GitHub : il remplacerait l'auteur. Un agent ne fusionne que si le propriétaire l'a autorisé, lui-même, pour ce travail. Jamais sur une CI rouge ou en attente.
 - Vérification locale avant push : `npm test`.
 - Admin de rédaction : elle se développe ici, sous `admin/`, et nulle part ailleurs. JavaScript simple (pas de TypeScript), car le Kiosque l'importe depuis `node_modules`. Chaque fichier de `admin/assets/` figure dans `ADMIN_ASSETS` (`admin/page.js`) ; ceux du mode serveur dans `SERVER_ASSETS` (`src/redaction-page.ts`) et dans `SOCLE_REDACTION_ASSETS` (PHP). La base de la démo (sql.js, MIT : `sqljs-db.js`, `sql-wasm.js`, `sql-wasm.wasm`) n'est jamais servie en mode serveur : elle n'existe qu'en mode navigateur. `npm run ui` recopie sql.js tel quel. PGlite (Apache-2.0, incompatible avec GPL-2.0-only) est retiré : ne pas le remettre. Après un changement de `admin/page.js` ou de `admin/ui/`, lancer `npm run ui` et versionner `admin/assets/admin.css` et `admin/serveur.html`.
